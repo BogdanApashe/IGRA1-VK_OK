@@ -1,0 +1,229 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, height=device-height, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover">
+  <title>IGRA1</title>
+  <script src="https://unpkg.com/@vkontakte/vk-bridge/dist/browser.min.js"></script>
+  <style>
+    html, body {
+      margin: 0;
+      padding: 0;
+      width: 100%;
+      height: 100%;
+      overflow: hidden;
+      background: #000;
+      touch-action: none;
+      -webkit-user-select: none;
+      user-select: none;
+      -webkit-touch-callout: none;
+    }
+    #unity-canvas {
+      position: fixed;
+      inset: 0;
+      width: 100%;
+      height: 100%;
+      display: block;
+      background: #000;
+      touch-action: none;
+    }
+    #loading-cover {
+      position: fixed;
+      inset: 0;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      background: #000;
+      z-index: 10;
+    }
+    #progress-bar-bg {
+      width: min(320px, 70vw);
+      height: 12px;
+      border-radius: 6px;
+      background: #222;
+      overflow: hidden;
+    }
+    #progress-bar-fill {
+      width: 0%;
+      height: 100%;
+      background: #fff;
+      transition: width 0.1s linear;
+    }
+  </style>
+</head>
+<body>
+  <canvas id="unity-canvas" tabindex="-1"></canvas>
+  <div id="loading-cover">
+    <div id="progress-bar-bg">
+      <div id="progress-bar-fill"></div>
+    </div>
+  </div>
+
+  <script src="Build/IGRA1_V1_VK_OK.loader.js"></script>
+  <script>
+    const canvas = document.querySelector("#unity-canvas");
+    const loadingCover = document.querySelector("#loading-cover");
+    const progressBarFill = document.querySelector("#progress-bar-fill");
+
+    document.addEventListener("contextmenu", (e) => e.preventDefault());
+    document.addEventListener("dragstart", (e) => e.preventDefault());
+    window.addEventListener("keydown", (e) => {
+      if (["ArrowUp", "ArrowDown", "ArrowLeft", "ArrowRight", "Space"].includes(e.code)) {
+        e.preventDefault();
+      }
+    }, { passive: false });
+
+    function focusCanvas() {
+      window.focus();
+      if (canvas) canvas.focus();
+    }
+    canvas.addEventListener("pointerdown", focusCanvas);
+
+    // ==================== МОСТ К VK BRIDGE (ВК / ОК) ====================
+    let unityInstance = null;
+    let receiverName = "";
+    let vkInitSent = false;
+    let platformPaused = false;
+
+    function sendToUnity(methodName, value) {
+      if (!unityInstance || !receiverName) return;
+      try {
+        if (value === undefined) {
+          unityInstance.SendMessage(receiverName, methodName);
+        } else {
+          unityInstance.SendMessage(receiverName, methodName, String(value));
+        }
+      } catch (e) {
+        console.warn("[VKBridge] SendMessage error:", methodName, e);
+      }
+    }
+
+    function hasVkBridge() {
+      return typeof vkBridge !== "undefined" && typeof vkBridge.send === "function";
+    }
+
+    function isInsideVk() {
+      return hasVkBridge() && typeof vkBridge.isEmbedded === "function" && vkBridge.isEmbedded();
+    }
+
+    function initVkBridge() {
+      if (vkInitSent || !hasVkBridge()) return;
+      vkInitSent = true;
+      vkBridge.send("VKWebAppInit").catch((err) => {
+        console.warn("[VKBridge] VKWebAppInit error (local or offline):", err);
+      });
+    }
+
+    // Обязательная инициализация VK Bridge сразу при загрузке страницы
+    initVkBridge();
+
+    // Подписка на сворачивание и возврат в приложение ВКонтакте (для паузы звука и времени)
+    if (hasVkBridge() && typeof vkBridge.subscribe === "function") {
+      vkBridge.subscribe((e) => {
+        if (!e || !e.detail) return;
+        const type = e.detail.type;
+        if (type === "VKWebAppViewHide") {
+          platformPaused = true;
+          sendToUnity("OnVKGamePause");
+        } else if (type === "VKWebAppViewRestore") {
+          platformPaused = false;
+          sendToUnity("OnVKGameResume");
+          focusCanvas();
+        }
+      });
+    }
+
+    // Страховка для браузерной версии: глушим звук при переключении вкладки
+    document.addEventListener("visibilitychange", () => {
+      if (document.hidden) {
+        platformPaused = true;
+        sendToUnity("OnVKGamePause");
+      } else {
+        platformPaused = false;
+        sendToUnity("OnVKGameResume");
+        focusCanvas();
+      }
+    });
+
+    window.VKBridge = {
+      registerReceiver: function (name) {
+        receiverName = name;
+        if (platformPaused) {
+          sendToUnity("OnVKGamePause");
+        }
+      },
+
+      init: function () {
+        initVkBridge();
+      },
+
+      showFullscreenAdv: function () {
+        // При локальном тесте вне ВКонтакте не зависаем, сразу продолжаем игру
+        if (!isInsideVk()) {
+          sendToUnity("OnVKFullscreenClosed", "0");
+          return;
+        }
+
+        let finished = false;
+        function finish(wasShown) {
+          if (finished) return;
+          finished = true;
+          focusCanvas();
+          sendToUnity("OnVKFullscreenClosed", wasShown ? "1" : "0");
+        }
+
+        vkBridge.send("VKWebAppShowNativeAds", { ad_format: "interstitial" })
+          .then((data) => finish(!!(data && data.result)))
+          .catch((err) => {
+            console.warn("[VKBridge] Interstitial error:", err);
+            finish(false);
+          });
+      },
+
+      showRewardedVideo: function () {
+        if (!isInsideVk()) {
+          sendToUnity("OnVKRewardedClosed", "0");
+          return;
+        }
+
+        let finished = false;
+        function finish(earned) {
+          if (finished) return;
+          finished = true;
+          focusCanvas();
+          sendToUnity("OnVKRewardedClosed", earned ? "1" : "0");
+        }
+
+        vkBridge.send("VKWebAppShowNativeAds", { ad_format: "reward" })
+          .then((data) => finish(!!(data && data.result)))
+          .catch((err) => {
+            console.warn("[VKBridge] Rewarded error:", err);
+            finish(false);
+          });
+      }
+    };
+
+    const config = {
+      dataUrl: "Build/IGRA1_V1_VK_OK.data.unityweb",
+      frameworkUrl: "Build/IGRA1_V1_VK_OK.framework.js.unityweb",
+      codeUrl: "Build/IGRA1_V1_VK_OK.wasm.unityweb",
+      streamingAssetsUrl: "StreamingAssets",
+      companyName: "DefaultCompany",
+      productName: "IGRA1",
+      productVersion: "1.0",
+    };
+
+    createUnityInstance(canvas, config, (progress) => {
+      progressBarFill.style.width = (100 * progress) + "%";
+    }).then((instance) => {
+      unityInstance = instance;
+      loadingCover.style.display = "none";
+      if (platformPaused && receiverName) {
+        sendToUnity("OnVKGamePause");
+      }
+    }).catch((message) => {
+      console.error(message);
+    });
+  </script>
+</body>
+</html>
